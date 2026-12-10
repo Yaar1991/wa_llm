@@ -37,7 +37,8 @@ from utils.participant_notes import (
     merge_learned,
     save_learned,
 )
-from whatsapp import WhatsAppClient
+from whatsapp import SendMessageRequest, WhatsAppClient
+from whatsapp.jid import normalize_jid
 
 logger = logging.getLogger(__name__)
 
@@ -538,6 +539,22 @@ async def own_name_fallback(whatsapp: WhatsAppClient) -> dict[str, str]:
     return {my_jid.user: my_name} if my_name else {}
 
 
+async def alert_owner(whatsapp: WhatsAppClient, text: str) -> None:
+    """
+    Send a note to the account owner's own chat ("Message yourself"), best effort.
+
+    It goes straight through the WhatsApp client, not BaseHandler, so it is never
+    stored: it is a direct message.
+    """
+    try:
+        my_jid = await whatsapp.get_my_jid()
+        await whatsapp.send_message(
+            SendMessageRequest(phone=normalize_jid(my_jid), message=text)
+        )
+    except Exception:
+        logger.exception("Could not send alert to own chat: %s", text)
+
+
 async def summarize_and_send_to_groups(
     settings: Settings,
     session: AsyncSession,
@@ -555,16 +572,18 @@ async def summarize_and_send_to_groups(
         min_messages = settings.summary_min_messages
 
     async with _run_lock:
-        groups = await session.exec(select(Group).where(col(Group.managed).is_(True)))
-        enabled_groups = list(groups.all())
-        if not enabled_groups:
-            logger.info("No enabled groups to summarize")
-            return {}
-
-        llm = model or build_model(settings)
-        fallback_names = await own_name_fallback(whatsapp)
         results: dict[str, SummaryStatus] = {}
         try:
+            groups = await session.exec(
+                select(Group).where(col(Group.managed).is_(True))
+            )
+            enabled_groups = list(groups.all())
+            if not enabled_groups:
+                logger.info("No enabled groups to summarize")
+                return {}
+
+            llm = model or build_model(settings)
+            fallback_names = await own_name_fallback(whatsapp)
             for group in enabled_groups:
                 results[
                     group.group_name or group.group_jid
@@ -577,9 +596,23 @@ async def summarize_and_send_to_groups(
                     min_messages,
                     fallback_names,
                 )
+        except Exception as e:
+            await alert_owner(
+                whatsapp, f"⚠️ Summary run crashed ({type(e).__name__}): {e}"
+            )
+            raise
         finally:
             used_model = any(status != "skipped" for status in results.values())
             if model is None and used_model and settings.unload_model_after_run:
                 await unload_model(settings)
+
+        failed = [name for name, status in results.items() if status == "failed"]
+        if failed:
+            hint = " Is Ollama running?" if settings.llm_provider == "ollama" else ""
+            await alert_owner(
+                whatsapp,
+                f"⚠️ Summary failed for: {', '.join(failed)}. "
+                f"Check the web-server logs.{hint}",
+            )
 
         return results

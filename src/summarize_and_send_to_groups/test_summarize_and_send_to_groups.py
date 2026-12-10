@@ -27,6 +27,7 @@ from summarize_and_send_to_groups import (
     summarize_and_send_to_group,
     summarize_and_send_to_groups,
 )
+from whatsapp.jid import parse_jid
 
 GROUP_JID = "123456789-123456@g.us"
 
@@ -223,10 +224,88 @@ async def test_summarize_and_send_to_groups_unloads_model_after_use(
         summary_module, "build_model", lambda settings: RecordingModel().model
     )
 
-    results = await summarize_and_send_to_groups(_settings(), session, AsyncMock())
+    whatsapp = AsyncMock()
+    results = await summarize_and_send_to_groups(_settings(), session, whatsapp)
 
     assert results == {"g": "sent"}
     unload.assert_awaited_once()
+    # A successful run sends no alert.
+    whatsapp.send_message.assert_not_awaited()
+
+
+def _owner_whatsapp() -> AsyncMock:
+    whatsapp = AsyncMock()
+    # A linked device JID, as gowa reports it: alerts go to the plain number.
+    whatsapp.get_my_jid.return_value = parse_jid("972500000000.0:12@s.whatsapp.net")
+    whatsapp.get_my_name.return_value = None
+    return whatsapp
+
+
+def _session_with_group(*results: object) -> MagicMock:
+    group = Group(group_jid=GROUP_JID, group_name="g", managed=True)
+    group.last_summary_sync = datetime(2026, 1, 1, 9, 0)
+    groups_result = MagicMock()
+    groups_result.all.return_value = [group]
+    session = MagicMock()
+    session.exec = AsyncMock(side_effect=[groups_result, *results])
+    session.commit = AsyncMock()
+    return session
+
+
+async def test_failed_group_alerts_the_owner_in_their_own_chat(
+    monkeypatch: pytest.MonkeyPatch, send_mock
+):
+    messages_result = MagicMock()
+    messages_result.all.return_value = _messages(20)
+    session = _session_with_group(messages_result)
+    monkeypatch.setattr(summary_module, "unload_model", AsyncMock())
+    monkeypatch.setattr(
+        summary_module, "summarize_with_brief", AsyncMock(side_effect=OSError("down"))
+    )
+    whatsapp = _owner_whatsapp()
+
+    results = await summarize_and_send_to_groups(
+        _settings(), session, whatsapp, model=RecordingModel().model
+    )
+
+    assert results == {"g": "failed"}
+    send_mock.assert_not_awaited()  # nothing posted to the group
+    whatsapp.send_message.assert_awaited_once()
+    request = whatsapp.send_message.await_args.args[0]
+    assert request.phone == "972500000000@s.whatsapp.net"
+    assert "g" in request.message and "Ollama" in request.message
+
+
+async def test_crashed_run_alerts_the_owner_and_still_raises(send_mock):
+    session = _session_with_group(RuntimeError("db gone"))
+    whatsapp = _owner_whatsapp()
+
+    with pytest.raises(RuntimeError, match="db gone"):
+        await summarize_and_send_to_groups(
+            _settings(), session, whatsapp, model=RecordingModel().model
+        )
+
+    whatsapp.send_message.assert_awaited_once()
+    assert "RuntimeError" in whatsapp.send_message.await_args.args[0].message
+
+
+async def test_alert_that_cannot_be_sent_does_not_break_the_run(
+    monkeypatch: pytest.MonkeyPatch, send_mock
+):
+    messages_result = MagicMock()
+    messages_result.all.return_value = _messages(20)
+    session = _session_with_group(messages_result)
+    monkeypatch.setattr(
+        summary_module, "summarize_with_brief", AsyncMock(side_effect=OSError("down"))
+    )
+    whatsapp = _owner_whatsapp()
+    whatsapp.send_message.side_effect = RuntimeError("whatsapp down")
+
+    results = await summarize_and_send_to_groups(
+        _settings(), session, whatsapp, model=RecordingModel().model
+    )
+
+    assert results == {"g": "failed"}
 
 
 def test_introduced_scripts_only_flags_alphabets_missing_from_chat():

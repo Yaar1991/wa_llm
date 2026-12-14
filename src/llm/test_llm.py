@@ -33,6 +33,14 @@ def test_build_model_points_at_ollama_openai_endpoint():
     assert str(model.client.base_url) == "http://ollama.test:11434/v1/"
 
 
+def test_ollama_model_sends_the_output_cap_as_max_tokens():
+    # Ollama ignores `max_completion_tokens`, so with it a looping model ran
+    # until the request timed out instead of stopping at LLM_MAX_OUTPUT_TOKENS.
+    profile = build_model(_settings()).profile
+
+    assert profile.get("openai_chat_supports_max_completion_tokens") is False
+
+
 def test_model_settings_disable_thinking_by_default():
     settings = build_model_settings(_settings())
     assert settings.get("openai_reasoning_effort") == "none"

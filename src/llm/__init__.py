@@ -10,6 +10,7 @@ from pydantic_ai.models.openai import (
     OpenAIResponsesModel,
     OpenAIResponsesModelSettings,
 )
+from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -35,6 +36,10 @@ def build_model(settings: Settings) -> OpenAIChatModel | OpenAIResponsesModel:
     return OpenAIChatModel(
         settings.ollama_model,
         provider=OllamaProvider(base_url=f"{base_url}/v1"),
+        # Ollama ignores `max_completion_tokens` and only reads `max_tokens`.
+        # Without this, LLM_MAX_OUTPUT_TOKENS never reaches it, and a model
+        # stuck in a loop runs until the request times out.
+        profile=OpenAIModelProfile(openai_chat_supports_max_completion_tokens=False),
     )
 
 

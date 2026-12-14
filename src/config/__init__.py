@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     # summarized in parts and then merged. Keep it well below the Ollama
     # context length (OLLAMA_CONTEXT_LENGTH).
     summary_chunk_max_chars: int = 12000
+    # Each part after the first starts with up to this many characters from the
+    # end of the previous part, as context, so a discussion that runs across
+    # the split isn't summarized as two unrelated halves. Counts toward
+    # SUMMARY_CHUNK_MAX_CHARS. Unset: an eighth of it (1500 by default).
+    summary_chunk_context_chars: Optional[int] = None
     # JSON file mapping display names to their Hebrew spelling in summaries.
     # New names are added to it automatically. Empty string leaves names as is.
     hebrew_names_file: str = "data/hebrew_names.json"
@@ -96,8 +101,20 @@ class Settings(BaseSettings):
 
         if self.summary_chunk_max_chars < 1000:
             raise ValueError("SUMMARY_CHUNK_MAX_CHARS must be at least 1000")
+        context = self.summary_chunk_context_chars
+        if context is not None and not 0 <= context < self.summary_chunk_max_chars // 2:
+            raise ValueError(
+                "SUMMARY_CHUNK_CONTEXT_CHARS must be under half of SUMMARY_CHUNK_MAX_CHARS"
+            )
 
         return self
+
+    @property
+    def chunk_context_chars(self) -> int:
+        """SUMMARY_CHUNK_CONTEXT_CHARS, or its default for the current part size."""
+        if self.summary_chunk_context_chars is None:
+            return self.summary_chunk_max_chars // 8
+        return self.summary_chunk_context_chars
 
 
 @lru_cache

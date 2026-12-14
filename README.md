@@ -98,13 +98,14 @@ cp .env.example .env
 | `OPENAI_API_KEY`               | OpenAI API key, required when `LLM_PROVIDER=openai`                               | (empty)                                                      |
 | `OPENAI_MODEL`                 | OpenAI model when `LLM_PROVIDER=openai`                                           | `gpt-6-luna`                                                 |
 | `LLM_DISABLE_THINKING`         | Ask thinking models to answer directly                                            | `true`                                                       |
-| `LLM_MAX_OUTPUT_TOKENS`        | Max tokens per model reply                                                        | `3072`                                                       |
+| `LLM_MAX_OUTPUT_TOKENS`        | Hard limit on tokens per model reply; a reply it cuts off is continued (up to 2 more requests) | `3072`                                                       |
 | `LLM_TIMEOUT_SECONDS`          | Timeout per model request                                                         | `600`                                                        |
 | `UNLOAD_MODEL_AFTER_RUN`       | Evict the model from RAM after each summary run                                   | `true`                                                       |
 | `SUMMARY_CRON`                 | When to summarize all enabled groups (crontab format). Empty disables scheduling. | `0 21 * * *`                                                 |
 | `SUMMARY_TIMEZONE`             | Timezone for `SUMMARY_CRON` and transcript times                                  | `Asia/Jerusalem`                                             |
 | `SUMMARY_MIN_MESSAGES`         | Skip a group until it has at least this many new messages                         | `15`                                                         |
 | `SUMMARY_CHUNK_MAX_CHARS`      | Longer chats are summarized in parts of this size, then merged                    | `12000`                                                      |
+| `SUMMARY_CHUNK_CONTEXT_CHARS`  | Each later part starts with this much of the previous part's end, so a discussion that crosses the split is followed | an eighth of `SUMMARY_CHUNK_MAX_CHARS` |
 | `HEBREW_NAMES_FILE`            | JSON file with the Hebrew spelling of each display name. Empty leaves names as is. | `data/hebrew_names.json`                                     |
 | `PARTICIPANT_NOTES_FILE`       | Your notes about the people in the group (see below). Empty disables.             | `data/participants.txt`                                      |
 | `LEARNED_NOTES_FILE`           | Notes the bot keeps about the people in the group. Empty disables learning.       | `data/participants_learned.txt`                              |

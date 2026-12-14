@@ -18,10 +18,13 @@ import summarize_and_send_to_groups as summary_module
 from config import Settings
 from models import Group, Message, Sender
 from summarize_and_send_to_groups import (
+    CONTEXT_START,
+    CURRENT_START,
     _generate,
     clean_output,
     introduced_scripts,
     pack_chunks,
+    pack_chunks_with_context,
     resolve_hebrew_names,
     summarize,
     summarize_and_send_to_group,
@@ -579,3 +582,132 @@ async def test_prompts_ask_for_hebrew_only_and_keep_slang():
     system = recorder.calls[0][0]
     assert "Hebrew letters only" in system and "Never copy a link" in system
     assert "ספינים" in system and "API, GitHub" not in system
+
+
+def _replies(*replies: tuple[str, str]):
+    """
+    FunctionModel that answers with (text, finish_reason) pairs in order and
+    records the messages it was sent each time.
+    """
+    queue = list(replies)
+    seen: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(list(messages))
+        text, reason = queue.pop(0)
+        return ModelResponse(parts=[TextPart(text)], finish_reason=reason)  # type: ignore[arg-type]
+
+    return FunctionModel(respond), seen
+
+
+async def test_cut_off_answer_is_continued_from_its_last_finished_point():
+    model, seen = _replies(
+        ("• דנה שאלה על הטיול\n• יוסי ענה שהוא\n• רותי הצי", "length"),
+        ("• רותי הציעה לצאת מוקדם\n• כולם הסכימו", "stop"),
+    )
+
+    result = await _generate(
+        model, _settings(), "quick_summary.j2", "דנה: שלום", group_name="g"
+    )
+
+    assert result == (
+        "• דנה שאלה על הטיול\n• יוסי ענה שהוא\n• רותי הציעה לצאת מוקדם\n• כולם הסכימו"
+    )
+    # The model continues in the same conversation, from the finished points
+    # only: the half-written last one is gone.
+    assert len(seen) == 2
+    history = seen[1]
+    kept = history[-2]
+    assert isinstance(kept, ModelResponse)
+    assert [p.content for p in kept.parts if isinstance(p, TextPart)] == [
+        "• דנה שאלה על הטיול\n• יוסי ענה שהוא"
+    ]
+    request = history[-1]
+    assert isinstance(request, ModelRequest)
+    assert any(
+        isinstance(p, UserPromptPart) and "cut off" in str(p.content)
+        for p in request.parts
+    )
+
+
+async def test_answer_still_cut_off_keeps_only_finished_points():
+    model, seen = _replies(
+        ("• א\n• ב חצ", "length"),
+        ("• ב\n• ג חצ", "length"),
+        ("• ג\n• ד חצ", "length"),
+    )
+
+    result = await _generate(
+        model, _settings(), "quick_summary.j2", "דנה: שלום", group_name="g"
+    )
+
+    assert result == "• א\n• ב\n• ג"
+    assert len(seen) == 3  # the first answer plus two continuations, no more
+
+
+async def test_cut_off_paragraph_keeps_whole_sentences():
+    model, _ = _replies(
+        ("משפט ראשון. משפט שני. משפט של", "length"),
+        ("משפט שלישי.", "stop"),
+    )
+
+    result = await _generate(
+        model, _settings(), "brief_summary.j2", "דנה: שלום", group_name="g"
+    )
+
+    assert result == "משפט ראשון. משפט שני. משפט שלישי."
+
+
+def test_parts_carry_the_end_of_the_previous_part_as_context():
+    lines = [f"line {i:02d} " + "x" * 20 for i in range(12)]  # 28 chars each
+
+    parts = pack_chunks_with_context(lines, max_chars=200, context_chars=60)
+
+    assert len(parts) > 1
+    assert all(len(p) <= 200 for p in parts)
+    assert CONTEXT_START not in parts[0]
+    covered = []
+    for previous, part in zip(parts, parts[1:]):
+        context, _, current = part.partition(CURRENT_START)
+        assert context.startswith(CONTEXT_START)
+        context_lines = context.strip().splitlines()[1:]
+        # Context is the previous part's last whole lines.
+        assert context_lines and previous.rstrip().endswith(context_lines[-1])
+        assert len("\n".join(context_lines)) <= 60
+        covered += current.strip().splitlines()
+    first = parts[0].splitlines()
+    # Every line is summarized exactly once, in order.
+    assert first + covered == lines
+
+
+def test_chat_that_fits_in_one_part_gets_no_context():
+    assert pack_chunks_with_context(["a", "b"], max_chars=200, context_chars=60) == [
+        "a\nb"
+    ]
+
+
+async def test_long_chat_parts_tell_the_model_about_the_context():
+    recorder = RecordingModel()
+    settings = _settings(summary_chunk_max_chars=1000, summary_chunk_context_chars=200)
+
+    await summarize(recorder.model, settings, "group", _messages(60, text="x" * 40))
+
+    partial_calls = [c for c in recorder.calls if "part " in c[0]]
+    assert len(partial_calls) >= 2
+    assert all(len(user) <= 1000 for _, user in partial_calls)
+    first_system, first_user = partial_calls[0]
+    assert CONTEXT_START not in first_user
+    later_system, later_user = partial_calls[1]
+    assert later_user.startswith(CONTEXT_START)
+    assert CONTEXT_START in later_system and "already" in later_system
+
+
+def test_context_must_leave_room_for_new_messages():
+    with pytest.raises(ValueError, match="SUMMARY_CHUNK_CONTEXT_CHARS"):
+        _settings(summary_chunk_max_chars=2000, summary_chunk_context_chars=1000)
+
+
+def test_context_defaults_to_an_eighth_of_the_part_size():
+    assert _settings().chunk_context_chars == 1500
+    assert _settings(summary_chunk_max_chars=1000).chunk_context_chars == 125
+    assert _settings(summary_chunk_context_chars=0).chunk_context_chars == 0

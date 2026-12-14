@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from typing import Literal, Mapping
 from zoneinfo import ZoneInfo
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentRunResult
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -61,6 +62,13 @@ _NOTES_SEPARATOR = "\n\n---\n\n"
 # Shown above the short recap that is sent before the full summary.
 _BRIEF_HEADER = "*בקצרה:*"
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+# Mark the end of the previous part that starts each later part of a long
+# chat, as context for a discussion that runs across the split.
+CONTEXT_START = "=== הקשר: סוף החלק הקודם (כבר סוכם) ==="
+CURRENT_START = "=== החלק הנוכחי ==="
+# Extra requests allowed when an answer is cut off by LLM_MAX_OUTPUT_TOKENS.
+_CONTINUATIONS = 2
+_SENTENCE_END_RE = re.compile(r"[.!?](?=\s|$)")
 # Alphabets small models sometimes drift into mid-sentence. An output may only
 # use one of these if the chat itself contains it.
 _FOREIGN_SCRIPTS = {
@@ -96,25 +104,80 @@ def as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
-def pack_chunks(items: list[str], max_chars: int, separator: str = "\n") -> list[str]:
-    """
-    Greedily join consecutive items into chunks of at most `max_chars`.
-    A single item longer than `max_chars` is truncated.
-    """
-    chunks: list[str] = []
+def _pack(items: list[str], max_chars: int, separator: str) -> list[list[str]]:
+    groups: list[list[str]] = []
     current: list[str] = []
     size = 0
     for item in items:
         item = item[:max_chars]
         added = len(item) + (len(separator) if current else 0)
         if current and size + added > max_chars:
-            chunks.append(separator.join(current))
+            groups.append(current)
             current, size, added = [], 0, len(item)
         current.append(item)
         size += added
     if current:
-        chunks.append(separator.join(current))
-    return chunks
+        groups.append(current)
+    return groups
+
+
+def pack_chunks(items: list[str], max_chars: int, separator: str = "\n") -> list[str]:
+    """
+    Greedily join consecutive items into chunks of at most `max_chars`.
+    A single item longer than `max_chars` is truncated.
+    """
+    return [separator.join(group) for group in _pack(items, max_chars, separator)]
+
+
+def _last_lines(lines: list[str], max_chars: int) -> list[str]:
+    """The most whole lines from the end that fit in `max_chars`."""
+    taken: list[str] = []
+    size = -1
+    for line in reversed(lines):
+        size += len(line) + 1
+        if size > max_chars:
+            break
+        taken.append(line)
+    return taken[::-1]
+
+
+def pack_chunks_with_context(
+    lines: list[str], max_chars: int, context_chars: int
+) -> list[str]:
+    """
+    Split transcript lines into parts of at most `max_chars`. Each part after
+    the first starts with the previous part's last lines (up to
+    `context_chars`) between CONTEXT_START and CURRENT_START, so a discussion
+    cut by the split can be followed. Every line is in exactly one part's
+    current section.
+    """
+    whole = "\n".join(lines)
+    if len(whole) <= max_chars:
+        return [whole] if lines else []
+
+    overhead = len(CONTEXT_START) + len(CURRENT_START) + 3  # their line breaks
+    groups = _pack(lines, max_chars - context_chars - overhead, "\n")
+    parts = ["\n".join(groups[0])]
+    for previous, group in zip(groups, groups[1:]):
+        body = "\n".join(group)
+        context = "\n".join(_last_lines(previous, context_chars))
+        parts.append(
+            f"{CONTEXT_START}\n{context}\n{CURRENT_START}\n{body}" if context else body
+        )
+    return parts
+
+
+def finished_part(text: str) -> str:
+    """
+    A cut-off answer without its unfinished end: everything before its last
+    line, or for a single paragraph, its whole sentences. Empty if nothing in
+    it is known to be finished.
+    """
+    text = text.rstrip()
+    if "\n" in text:
+        return text[: text.rindex("\n")].rstrip()
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(text)]
+    return text[: ends[-1]] if ends else ""
 
 
 def clean_output(text: str) -> str:
@@ -143,17 +206,55 @@ def strip_scripts(text: str, scripts: set[str]) -> str:
     before_sleep=before_sleep_log(logger, logging.WARNING),
     reraise=True,
 )
+async def _request(
+    agent: Agent[None, str], prompt: str, history: list[ModelMessage] | None = None
+) -> AgentRunResult[str]:
+    return await agent.run(prompt, message_history=history)
+
+
 async def _run_agent(
     model: Model, settings: Settings, system_prompt: str, content: str
 ) -> str:
+    """
+    The model's answer. LLM_MAX_OUTPUT_TOKENS is a hard limit per request: an
+    answer it cuts off loses its unfinished last point, and the model is asked
+    to continue from there, up to `_CONTINUATIONS` times.
+    """
     agent = Agent(
         model=model,
         system_prompt=system_prompt,
         output_type=str,
         model_settings=build_model_settings(settings),
     )
-    result = await agent.run(content)
-    return clean_output(result.output)
+    result = await _request(agent, content)
+    answer, separator = "", ""
+    for continuation in range(1, _CONTINUATIONS + 2):
+        text = result.output
+        if result.response.finish_reason != "length":
+            return clean_output(answer + separator + text if answer else text)
+        kept = finished_part(text)
+        if not kept:
+            logger.warning("Answer cut off before finishing any point; keeping it")
+            return clean_output(answer + separator + text if answer else text)
+        answer = answer + separator + kept if answer else kept
+        separator = "\n" if "\n" in text.rstrip() else " "
+        if continuation > _CONTINUATIONS:
+            break
+        logger.warning(
+            "Answer reached the %d-token limit; asking the model to continue (%d/%d)",
+            settings.llm_max_output_tokens,
+            continuation,
+            _CONTINUATIONS,
+        )
+        history = [*result.all_messages()[:-1], ModelResponse(parts=[TextPart(kept)])]
+        result = await _request(
+            agent, prompt_manager.render("continue_answer.j2"), history
+        )
+    logger.warning(
+        "Answer still cut off after %d continuations; keeping its finished points",
+        _CONTINUATIONS,
+    )
+    return clean_output(answer)
 
 
 def has_latin(text: str) -> bool:
@@ -317,7 +418,7 @@ async def _summarize_full(
     lines = chat_lines(
         messages, ZoneInfo(settings.summary_timezone), fallback_names, hebrew_names
     )
-    chunks = pack_chunks(lines, max_chars)
+    chunks = pack_chunks_with_context(lines, max_chars, settings.chunk_context_chars)
 
     if len(chunks) == 1:
         full = await _generate(
@@ -342,6 +443,9 @@ async def _summarize_full(
             part=i,
             total=len(chunks),
             participant_notes=participant_notes,
+            has_context=chunk.startswith(CONTEXT_START),
+            context_start=CONTEXT_START,
+            current_start=CURRENT_START,
         )
         for i, chunk in enumerate(chunks, start=1)
     ]
